@@ -1,0 +1,15 @@
+.local/
+artifacts/
+*.apk
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.env
+auth.json
+**/auth.json
+*.sqlite3
+*.db
+docs/recon/samples/
+.pytest_cache/
+.DS_Store
