@@ -16,7 +16,7 @@
 
 1. **番号与元数据检索**：支持番号、演员、关键词搜索，提取发售日、评分、导演、系列、完整演员列表与高清样图。
 2. **演员档案与合作挖掘**：查询演员三围、别名、生日，联动 Gfriends 自动补齐高清头像，支持双演员合作作品（Co-star）交叉检索。
-3. **磁力链接清洗与多源播放**：智能提取并清洗磁力链接（标注中字/HD），自动匹配 MissAV、Jable、NJAV 等主流在线播放源。
+3. **磁力链接清洗与在线播放**：智能提取并清洗磁力链接（标注中字/HD），自动解析 MissAV 等主流在线播放源。
 4. **媒体库 NFO 刮削**：生成符合 Kodi / Emby / Jellyfin 规范的标准 `.nfo` 元数据文件。
 5. **AI Agent / 机器友好**：所有命令均支持 `--json` 输出，可无缝作为 Function Calling 工具接入各类大模型。
 
@@ -50,28 +50,31 @@ moviedb login
 ### 3. 常用 CLI 命令
 
 ```bash
-# 搜索番号或演员
+# 1. 搜索番号或演员
 moviedb search SSIS-123
 
-# 查询影片详情（原题、发售日、演员、样图）
+# 2. 查询影片详情（原题、发售日、演员、样图）
 moviedb movie get SSIS-123
 
-# 获取清洗后的磁力链接（需登录）
+# 3. 获取高清样图与直链 (JSON 模式，适合脚本/Agent 解析)
+moviedb movie get SSIS-123 --json
+
+# 4. 获取清洗后的磁力链接（需登录）
 moviedb movie magnets SSIS-123
 
-# 获取在线播放直达源（MissAV / Jable / NJAV 等）
-moviedb movie sources SSIS-123
+# 5. 获取在线播放解析源（MissAV 等）
+moviedb movie missav SSIS-123
 
-# 查询演员档案与高清头像
-moviedb actor "三上悠亚"
+# 6. 查询演员档案与 Gfriends 高清头像
+moviedb actor get "三上悠亚"
 
-# 查询两位演员的合作作品
-moviedb costar --actor "三上悠亚" --co "相泽南"
+# 7. 查询两位演员的合作作品 (Co-star)
+moviedb works --actor "三上悠亚" --actor "相泽南" --co-star
 
-# 查看年度 TOP250 排行榜
+# 8. 查看年度 TOP250 排行榜
 moviedb top --year 2025
 
-# 查看我收藏的演员（需登录）
+# 9. 查看我收藏的演员（需登录）
 moviedb collected-actors
 ```
 
