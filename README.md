@@ -1,4 +1,9 @@
 # moviedb
+ 
+ <p align="center">
+   <a href="https://linux.do"><img src="https://img.shields.io/badge/LINUX%20DO-Community-blue?style=flat-square" alt="LINUX DO"></a>
+   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-amber?style=flat-square" alt="License"></a>
+ </p>
 
 > 个人学术研究与影视元数据本地整理 CLI 工具，基于 JavDB App JSON API 与 AI Agent 工具底座设计。
 
@@ -99,6 +104,12 @@ def get_movie_info(code: str) -> dict:
 - [ ] **Docker 容器化**：提供一键在 NAS 及 Linux 服务器运行的轻量 CLI 镜像。
 - [ ] **本地媒体库自动监听与重命名刮削**：监听下载文件夹，自动重命名、下载海报并生成 NFO。
 - [ ] **字幕库自动匹配下载**：整合字幕源，提供磁链与外挂字幕的一站式匹配。
+
+---
+
+## 🤝 鸣谢 (Acknowledgements)
+
+- 感谢 [LINUX DO](https://linux.do) 社区及各位佬友的技术交流与灵感支持。
 
 ---
 
