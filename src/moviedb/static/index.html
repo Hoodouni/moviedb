@@ -19,9 +19,9 @@
     --beam-deep: #c99537;
     --ok: #7a9e86;
     --rose: #b56a5a;
-    --font-serif-zh: "Noto Serif SC", "Songti SC", "STSong", serif;
-    --font-serif-lat: "Cormorant Garamond", "Times New Roman", serif;
-    --font-ui: "DM Sans", "Noto Serif SC", "Hiragino Sans", "PingFang SC", system-ui, sans-serif;
+    --font-serif-zh: "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", SimSun, serif;
+    --font-serif-lat: "Cormorant Garamond", "Times New Roman", "Songti SC", serif;
+    --font-ui: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     --space-page: clamp(1.2rem, 3.8vw, 2.5rem);
     --max-w: 1180px;
     --header-h: 7.4rem;
@@ -1670,7 +1670,8 @@
 </style>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;1,400&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;1,9..40,400&family=Noto+Serif+SC:wght@300;400;500&display=swap" rel="stylesheet" />
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;1,400&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;1,9..40,400&family=Noto+Serif+SC:wght@300;400;500&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+<noscript><link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;1,400&family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;1,9..40,400&family=Noto+Serif+SC:wght@300;400;500&display=swap" rel="stylesheet" /></noscript>
 </head>
 <body>
 <header class="top">
@@ -1683,12 +1684,14 @@
       <button type="button" data-go="today" class="active">今日</button>
       <button type="button" data-go="year">年度</button>
       <button type="button" data-go="mine">收藏</button>
+      <button type="button" data-go="works">筛选</button>
       <button type="button" id="agentOpen">Agent</button>
     </nav>
     <form class="search-wrap" id="searchForm">
       <select id="searchType" title="类型">
         <option value="auto">智能</option>
         <option value="actor">演员</option>
+        <option value="maker">片商</option>
         <option value="movie">影片</option>
         <option value="">全部</option>
       </select>
@@ -1777,6 +1780,7 @@
       <h1 id="stageTitle">检索</h1>
     </div>
     <section id="worksFilters" class="filters" hidden>
+      <input id="wMaker" placeholder="片商 如 S1" />
       <input id="wActor" placeholder="演员 如 枫花恋" />
       <input id="wTag" placeholder="标签 如 口交" />
       <input id="wList" placeholder="片单名称（从详情点入）" readonly />
@@ -1964,6 +1968,8 @@
 
 <script>
 const $ = (s) => document.querySelector(s);
+const _FRONTEND_CACHE = new Map();
+
 const state = {
   mode: "home",
   chapter: "today",
@@ -1976,7 +1982,9 @@ const state = {
   topYear: String(new Date().getFullYear()),
   doorTimers: [],
   favData: null,
+  dailyMovies: [],
   yearMovies: [],
+  topYearFullCache: {},
   grok: false,
   agentId: "finder",
   agentSession: null,
@@ -1990,6 +1998,10 @@ const state = {
   historyDepth: 0,
   lightboxOpen: false,
   currentSearch: null,
+  currentBrowseKind: "",
+  currentBrowseParams: "",
+  currentMakerRef: "",
+  currentMakerZone: "",
 };
 const YEAR_PREVIEW = 24;
 const PAGE = 40;
@@ -2059,7 +2071,9 @@ async function handleRoute() {
     if (state.mode !== "home") {
       showHome();
     }
-    scrollToChapter(ch);
+    if (raw === "year" || raw === "mine") {
+      scrollToChapter(ch);
+    }
     return;
   }
 
@@ -2097,6 +2111,32 @@ async function handleRoute() {
     return;
   }
 
+  // 4.5. Maker Works
+  if (raw.startsWith("maker/")) {
+    const rest = raw.slice(6);
+    const [mid, qs] = rest.split("?");
+    const ref = decodeURIComponent(mid || "");
+    const params = new URLSearchParams(qs || "");
+    const zone = params.get("zone") || "censored";
+    const name = params.get("name") || "";
+    closeDrawerInternal();
+    closeAgentInternal();
+    closeLightboxInternal();
+    if (ref) {
+      const isSameMaker = state.mode === "browse" &&
+                          state.currentBrowseKind === "maker" &&
+                          state.currentMakerRef === ref &&
+                          state.currentMakerZone === zone &&
+                          state.feed && state.feed.seen && state.feed.seen.size > 0;
+      if (!isSameMaker) {
+        loadMakerWorks(ref, zone, name);
+      } else {
+        showBrowse();
+      }
+    }
+    return;
+  }
+
   // 5. Search
   if (raw.startsWith("search")) {
     const qs = raw.includes("?") ? raw.slice(raw.indexOf("?") + 1) : "";
@@ -2108,17 +2148,17 @@ async function handleRoute() {
     closeAgentInternal();
     closeLightboxInternal();
     if (q) {
-      $("#q").value = q;
-      $("#searchType").value = type;
-      $("#searchZone").value = zone;
-      const isActor = type === "actor";
-      const same = state.mode === "browse" &&
-                   state.currentSearch &&
-                   state.currentSearch.q === q &&
-                   state.currentSearch.type === type &&
-                   state.currentSearch.zone === zone &&
-                   state.feed && state.feed.seen && state.feed.seen.size > 0;
-      if (!same) {
+      if ($("#q")) $("#q").value = q;
+      if ($("#searchType")) $("#searchType").value = type;
+      if ($("#searchZone")) $("#searchZone").value = zone;
+      const isSameSearch = state.mode === "browse" &&
+                           state.currentBrowseKind === "search" &&
+                           state.currentSearch &&
+                           state.currentSearch.q === q &&
+                           state.currentSearch.type === type &&
+                           state.currentSearch.zone === zone &&
+                           state.feed && state.feed.seen && state.feed.seen.size > 0;
+      if (!isSameSearch) {
         runSearchDirect(q, type, zone, { skipHash: true });
       } else {
         showBrowse();
@@ -2134,21 +2174,38 @@ async function handleRoute() {
     closeDrawerInternal();
     closeAgentInternal();
     closeLightboxInternal();
+    const maker = params.get("maker") || "";
     const actor = params.get("actor") || "";
     const tag = params.get("tag") || "";
     const zone = params.get("zone") || "censored";
     const sort = params.get("sort") || "release";
     const single = params.get("single") === "true";
     const list = params.get("list") || "";
-    const label = params.get("label") || "片单";
-    $("#wActor").value = actor;
-    $("#wTag").value = tag;
-    $("#wZone").value = zone;
-    $("#wSort").value = sort;
-    $("#wSingle").checked = single;
-    $("#wList").dataset.id = list;
-    enterWorksWall(params.get("eye") || "Works", label);
-    runWorks({ skipHash: true });
+    const label = params.get("label") || (maker ? (actor ? `片商「${maker}」·「${actor}」` : `片商「${maker}」`) : (list ? `片单` : "片库筛选"));
+    if ($("#wMaker")) $("#wMaker").value = maker;
+    if ($("#wActor")) $("#wActor").value = actor;
+    if ($("#wTag")) $("#wTag").value = tag;
+    if ($("#wZone")) $("#wZone").value = zone;
+    if ($("#wSort")) $("#wSort").value = sort;
+    if ($("#wSingle")) $("#wSingle").checked = single;
+    if ($("#wList")) {
+      $("#wList").dataset.id = list;
+      if (label.startsWith("片单「")) {
+        $("#wList").value = label.slice(3, -1);
+      } else if (list) {
+        $("#wList").value = list;
+      }
+    }
+    const isSameWorks = state.mode === "browse" &&
+                        state.currentBrowseKind === "works" &&
+                        state.currentBrowseParams === qs &&
+                        state.feed && state.feed.seen && state.feed.seen.size > 0;
+    if (!isSameWorks) {
+      enterWorksWall(params.get("eye") || "Works", label);
+      runWorks({ skipHash: true, paramsString: qs });
+    } else {
+      showBrowse();
+    }
     return;
   }
 }
@@ -2179,7 +2236,16 @@ function envelopeError(data, fallback) {
   return fallback;
 }
 
-async function api(path) {
+async function api(path, { useCache = true } = {}) {
+  const isGet = !path.includes("chat") && !path.includes("save") && !path.includes("delete");
+  const cacheKey = path;
+  if (useCache && isGet && _FRONTEND_CACHE.has(cacheKey)) {
+    const { exp, data } = _FRONTEND_CACHE.get(cacheKey);
+    if (Date.now() < exp) {
+      return data;
+    }
+    _FRONTEND_CACHE.delete(cacheKey);
+  }
   const r = await fetch(path, { headers: headers() });
   const data = await r.json().catch(() => ({}));
   if (r.status === 401) {
@@ -2189,8 +2255,11 @@ async function api(path) {
   if (!r.ok || data.ok === false) {
     throw new Error(envelopeError(data, r.statusText || "request failed"));
   }
-  if (data && data.ok === true && "action" in data) return data.data;
-  return data;
+  const result = (data && data.ok === true && "action" in data) ? data.data : data;
+  if (useCache && isGet) {
+    _FRONTEND_CACHE.set(cacheKey, { exp: Date.now() + 180000, data: result });
+  }
+  return result;
 }
 
 function showTokenGate(show) {
@@ -2495,12 +2564,18 @@ async function loadFeedPage({ reset } = {}) {
         ? Array.isArray(data.actors)
           ? data.actors
           : []
+        : f.kind === "makers"
+        ? Array.isArray(data.makers)
+          ? data.makers
+          : []
         : moviesOf(data);
     const batch = f.kind === "actors" ? filterActorsByZone(raw, f.zone || "") : raw;
     const fresh = takeNew(batch);
     f.hasMore = raw.length >= (f.pageSize || PAGE) && fresh.length > 0;
     if (f.kind === "actors") {
       renderActors(fresh, null, { append: page > 1, keepFeed: true });
+    } else if (f.kind === "makers") {
+      renderMakers(fresh, null, { append: page > 1, keepFeed: true });
     } else {
       renderGrid(fresh, { append: page > 1, keepFeed: true });
     }
@@ -2640,32 +2715,60 @@ function takeUnused(used, list, n) {
   return out;
 }
 
-async function loadHome() {
-  showHome();
-  if ($("#worksFilters")) $("#worksFilters").hidden = true;
-  setStatus("上架今日…");
-  paintYearChips();
-  const yearQ = state.topYear ? "&year=" + encodeURIComponent(state.topYear) : "";
-  const [daily, top, uncen, fav] = await Promise.all([
-    api("/api/rank/movies?period=daily&type=censored"),
-    api("/api/top?all=true" + yearQ).catch(() => ({ movies: [] })),
-    api("/api/rank/movies?period=daily&type=uncensored").catch(() => ({ movies: [] })),
-    api("/api/favorites").catch(() => ({ actors: [], lists: [] })),
-  ]);
-  const d = moviesOf(daily);
-  const t = moviesOf(top);
-  paintFavorites(fav);
+function updateDoorStrips() {
+  const d = moviesOf(state.dailyMovies || []);
+  const t = moviesOf(state.yearMovies || []);
+  const fav = state.favData || {};
   const used = new Set();
-  const strips = [
-    { name: "今日", latin: "TODAY", go: "today", movies: takeUnused(used, d, 4) },
-    { name: "年度", latin: "YEAR", go: "year", movies: takeUnused(used, t, 4) },
-  ];
+  const strips = [];
+  const todayFrames = takeUnused(used, d, 4);
+  if (todayFrames.length) strips.push({ name: "今日", latin: "TODAY", go: "today", movies: todayFrames });
+  const yearFrames = takeUnused(used, t, 4);
+  if (yearFrames.length) strips.push({ name: "年度", latin: "YEAR", go: "year", movies: yearFrames });
   const mine = takeUnused(used, stillsFromActors(fav.actors || []), 4);
   if (mine.length) strips.push({ name: "收藏", latin: "MINE", go: "mine", movies: mine });
-  renderDoor(strips);
-  renderGrid(d, $("#gridToday"));
-  paintYearWall(t, (top && top.count) || t.length);
-  if ($("#todayMeta")) $("#todayMeta").textContent = (d.length || 0) + " frames";
+  if (strips.length) renderDoor(strips);
+}
+
+async function loadHome({ force = false } = {}) {
+  showHome();
+  if ($("#worksFilters")) $("#worksFilters").hidden = true;
+  paintYearChips();
+  
+  if (!state.homeLoaded || force) {
+    renderSkeletons($("#gridToday"), 8);
+    renderSkeletons($("#gridYear"), 8);
+    renderSkeletons($("#favActors"), 4);
+    renderSkeletons($("#favLists"), 4);
+  }
+  
+  setStatus("上架今日…");
+  const yearQ = state.topYear ? "&year=" + encodeURIComponent(state.topYear) : "";
+  const pDaily = api("/api/rank/movies?period=daily&type=censored" + (force ? "&nocache=true" : ""), { useCache: !force }).catch(() => ({ movies: [] }));
+  const pTop = api("/api/top?page=1" + yearQ + (force ? "&nocache=true" : ""), { useCache: !force }).catch(() => ({ movies: [] }));
+  const pFav = api("/api/favorites" + (force ? "?nocache=true" : ""), { useCache: !force }).catch(() => ({ actors: [], lists: [] }));
+  
+  pDaily.then((daily) => {
+    const d = moviesOf(daily);
+    state.dailyMovies = d;
+    renderGrid(d, $("#gridToday"));
+    if ($("#todayMeta")) $("#todayMeta").textContent = (d.length || 0) + " frames";
+    updateDoorStrips();
+  });
+  
+  pTop.then((top) => {
+    const t = moviesOf(top);
+    state.yearMovies = t;
+    paintYearWall(t, (top && top.count) || t.length);
+    updateDoorStrips();
+  });
+  
+  pFav.then((fav) => {
+    paintFavorites(fav);
+    updateDoorStrips();
+  });
+  
+  await Promise.all([pDaily, pTop, pFav]);
   state.homeLoaded = true;
   setStatus("");
   watchChapters();
@@ -2684,21 +2787,45 @@ function paintYearWall(movies, count) {
   }
 }
 
-function openYearAll() {
-  const movies = state.yearMovies || [];
-  if (!movies.length) return;
-  const label = state.topYear ? `${state.topYear}年度 TOP250` : "综合 TOP250";
+async function openYearAll() {
+  const label = state.topYear ? `${state.topYear}年度 TOP` : "综合 TOP";
   setStage("Official", label);
-  renderGrid(movies);
-  setStatus(`${label} · ${movies.length}`);
+  hideHero();
+  showBrowse();
+  if ($("#worksFilters")) $("#worksFilters").hidden = true;
+  if ($("#topFilters")) $("#topFilters").hidden = true;
+  
+  const yearKey = state.topYear || "all";
+  if (state.topYearFullCache[yearKey]) {
+    renderGrid(state.topYearFullCache[yearKey]);
+    setStatus(`${label} · ${state.topYearFullCache[yearKey].length}`);
+    return;
+  }
+  
+  startFeed({
+    kind: "top",
+    label,
+    pageSize: PAGE,
+    build: async (page) => {
+      const yearQ = state.topYear ? "&year=" + encodeURIComponent(state.topYear) : "";
+      const res = await api(`/api/top?all=true${yearQ}`);
+      const movies = moviesOf(res);
+      state.topYearFullCache[yearKey] = movies;
+      return res;
+    },
+  });
+  renderSkeletons($("#grid"), 8);
+  await loadFeedPage({ reset: true });
 }
 
 async function loadYear() {
   setStatus(`载入 ${state.topYear || "综合"}…`);
   const yearQ = state.topYear ? "&year=" + encodeURIComponent(state.topYear) : "";
-  const top = await api("/api/top?all=true" + yearQ);
+  renderSkeletons($("#gridYear"), 8);
+  const top = await api("/api/top?page=1" + yearQ).catch(() => ({ movies: [] }));
   const t = moviesOf(top);
   paintYearWall(t, (top && top.count) || t.length);
+  updateDoorStrips();
   setStatus("");
 }
 
@@ -2880,8 +3007,9 @@ async function runSearchDirect(q, type, zone, { skipHash = false } = {}) {
   if ($("#worksFilters")) $("#worksFilters").hidden = true;
   if ($("#topFilters")) $("#topFilters").hidden = true;
   const isActor = type === "actor";
+  const isMaker = type === "maker";
   startFeed({
-    kind: isActor ? "actors" : "search",
+    kind: isActor ? "actors" : isMaker ? "makers" : "search",
     label: `检索 "${q}"`,
     zone,
     build: (page) => {
@@ -2936,29 +3064,120 @@ function renderActors(actors, gridEl, opts = {}) {
   });
 }
 
-async function runWorks({ skipHash = false } = {}) {
+function renderMakers(makers, gridEl, opts = {}) {
+  const grid = gridEl || $("#grid");
+  const append = !!opts.append;
+  if (!gridEl) {
+    showBrowse();
+    $("#grid").classList.remove("wall");
+    if (!append && !opts.keepFeed) resetFeed();
+  }
+  if (!gridEl && $("#empty")) $("#empty").hidden = true;
+  if (!append) grid.innerHTML = "";
+  const start = append ? grid.querySelectorAll("article.card").length : 0;
+  if (!gridEl) $("#resultMeta").textContent = start + makers.length + " frames";
+  makers.forEach((m, idx) => {
+    const i = start + idx;
+    const card = document.createElement("article");
+    card.className = "card";
+    card.style.setProperty("--i", String(Math.min(i, 24)));
+    const name = m.name || m.id || "";
+    const t = actorTypeNum(m);
+    const zLabel = ZONE_LABEL[t] || "厂牌";
+    const zKey = ZONE_BY_TYPE[t] || "censored";
+    const count = m.videos_count != null ? `${m.videos_count} 部作品` : "片商";
+    card.innerHTML = `
+      <div class="poster" style="display:flex;align-items:center;justify-content:center;background:rgba(242,237,230,0.05);font-size:1.4rem;font-weight:500;color:var(--beam)">
+        <span>${escapeHtml(name.slice(0, 4))}</span>
+      </div>
+      <div class="body">
+        <div class="num">${escapeHtml(m.id || "")} · ${escapeHtml(zLabel)}</div>
+        <div class="title">${escapeHtml(name)}</div>
+        <div class="date">${escapeHtml(count)} · 点击查看作品</div>
+      </div>`;
+    card.addEventListener("click", () => {
+      openMakerWorks(m.id || name, zKey, name);
+    });
+    grid.appendChild(card);
+  });
+}
+
+function openMakerWorks(ref, zone = "censored", name = "") {
+  const mName = name || ref;
+  setHash(`#/maker/${encodeURIComponent(ref)}?zone=${encodeURIComponent(zone || "censored")}`);
+  loadMakerWorks(ref, zone, mName);
+}
+
+async function loadMakerWorks(ref, zone = "censored", name = "") {
+  closeDrawerInternal();
+  closeAgentInternal();
+  closeLightboxInternal();
+  hideHero();
+  showBrowse();
+  const label = name ? `片商「${name}」` : `片商 ${ref}`;
+  setStage("Maker", label);
+  state.currentBrowseKind = "maker";
+  state.currentMakerRef = ref;
+  state.currentMakerZone = zone || "censored";
+  if ($("#worksFilters")) {
+    $("#worksFilters").hidden = false;
+    $("#wMaker").value = ref;
+    $("#wActor").value = "";
+    $("#wTag").value = "";
+    $("#wList").value = "";
+    $("#wZone").value = zone || "censored";
+  }
+  if ($("#topFilters")) $("#topFilters").hidden = true;
+  startFeed({
+    kind: "works",
+    label,
+    zone,
+    build: (page) => {
+      const params = new URLSearchParams({
+        maker: ref,
+        zone: zone || "censored",
+        page: String(page),
+        limit: String(PAGE),
+      });
+      return api("/api/works?" + params);
+    },
+  });
+  renderSkeletons($("#grid"), 8);
+  await loadFeedPage({ reset: true });
+}
+
+async function runWorks({ skipHash = false, paramsString = "" } = {}) {
   const zone = $("#wZone").value;
   const sort = $("#wSort").value;
+  const maker = ($("#wMaker") && $("#wMaker").value.trim()) || "";
   const actor = $("#wActor").value.trim();
   const tagEl = $("#wTag");
   const tag = (tagEl.dataset.id || tagEl.value || "").trim();
   const listId = ($("#wList").dataset.id || "").trim();
   const single = $("#wSingle").checked;
   const lname = $("#wList").value.trim();
-  const head = lname ? `片单「${lname}」` : "片单";
+  const head = maker
+    ? (actor ? `片商「${maker}」·「${actor}」` : `片商「${maker}」`)
+    : (lname ? `片单「${lname}」` : "片库筛选");
   hideHero();
+  showBrowse();
+
+  const qs = paramsString || (new URLSearchParams({
+    zone,
+    sort,
+    label: head,
+    ...(maker ? { maker } : {}),
+    ...(actor ? { actor } : {}),
+    ...(tag ? { tag } : {}),
+    ...(listId ? { list: listId } : {}),
+    ...(single ? { single: "true" } : {}),
+  })).toString();
+
+  state.currentBrowseKind = "works";
+  state.currentBrowseParams = qs;
 
   if (!skipHash) {
-    const params = new URLSearchParams({
-      zone,
-      sort,
-      label: head,
-    });
-    if (actor) params.set("actor", actor);
-    if (tag) params.set("tag", tag);
-    if (listId) params.set("list", listId);
-    if (single) params.set("single", "true");
-    setHash("#/works?" + params.toString());
+    setHash("#/works?" + qs);
   }
 
   startFeed({
@@ -2973,6 +3192,7 @@ async function runWorks({ skipHash = false } = {}) {
         limit: String(PAGE),
         page: String(page),
       });
+      if (maker) params.append("maker", maker);
       if (actor) params.append("actor", actor);
       if (tag) params.append("tag", tag);
       if (listId) params.append("list", listId);
@@ -2992,14 +3212,28 @@ function enterWorksWall(eyebrow, heading) {
 }
 
 function openListWorks(lst) {
-  $("#wList").value = lst.name || lst.id || "";
-  $("#wList").dataset.id = lst.id || "";
-  $("#wActor").value = "";
-  $("#wTag").value = "";
-  $("#wTag").dataset.id = "";
-  enterWorksWall("List", lst.name || lst.id || "片单");
-  runWorks();
+  const listId = String((lst && (lst.id || lst.name)) || "").trim();
+  const listName = (lst && (lst.name || lst.title || lst.id)) || "片单";
+  if ($("#wList")) {
+    $("#wList").value = listName;
+    $("#wList").dataset.id = listId;
+  }
+  if ($("#wActor")) $("#wActor").value = "";
+  if ($("#wTag")) {
+    $("#wTag").value = "";
+    $("#wTag").dataset.id = "";
+  }
+  if ($("#wMaker")) $("#wMaker").value = "";
   closeDrawerInternal();
+  enterWorksWall("List", `片单「${listName}」`);
+  const params = new URLSearchParams({
+    list: listId,
+    zone: ($("#wZone") && $("#wZone").value) || "censored",
+    sort: ($("#wSort") && $("#wSort").value) || "release",
+    label: `片单「${listName}」`,
+  });
+  setHash("#/works?" + params.toString());
+  runWorks({ skipHash: true, paramsString: params.toString() });
 }
 
 async function loadQueue() {
@@ -3503,12 +3737,15 @@ async function loadMovieDetail(ref) {
     }
     renderGallery(gallery);
 
+    const makerHtml = movie.maker_name
+      ? `<span class="meta-link" style="color:var(--beam);cursor:pointer;" onclick="openMakerWorks('${escapeHtml(movie.maker_id || movie.maker_name)}', '${movie.zone || 'censored'}', '${escapeHtml(movie.maker_name)}')">${escapeHtml(movie.maker_name)} →</span>`
+      : "";
     const rows = [
       ["ID", movie.id],
       ["发售", (movie.release_date || "").toString().slice(0, 10)],
       ["时长", movie.duration != null ? `${movie.duration} 分` : ""],
       ["评分", movie.score || movie.rating || ""],
-      ["厂牌", movie.maker_name],
+      ["厂牌", makerHtml || movie.maker_name],
       ["导演", movie.director_name],
       ["系列", movie.series_name],
       ["字幕", movie.has_cnsub ? "有" : ""],
@@ -3521,10 +3758,11 @@ async function loadMovieDetail(ref) {
     ];
     $("#dKv").innerHTML = rows
       .filter(([, v]) => v !== null && v !== undefined && v !== "")
-      .map(
-        ([k, v]) =>
-          `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v))}</dd>`
-      )
+      .map(([k, v]) => {
+        const val = String(v);
+        const body = val.includes("<") ? val : escapeHtml(val);
+        return `<dt>${escapeHtml(k)}</dt><dd>${body}</dd>`;
+      })
       .join("");
 
     const actors = (movie.actors || []).map((a) => ({
@@ -3672,7 +3910,6 @@ function showHome() {
   }
   if ($("#worksFilters")) $("#worksFilters").hidden = true;
   if ($("#resultMeta")) $("#resultMeta").textContent = "";
-  resetFeed();
   setStatus("");
   paintNav();
 }
@@ -3719,6 +3956,12 @@ function watchChapters() {
 }
 
 async function goChapter(go) {
+  if (go === "works") {
+    setHash("#/works");
+    enterWorksWall("Works", "片库筛选");
+    runWorks({ skipHash: true });
+    return;
+  }
   setHash("#/" + go);
   if (!state.homeLoaded) {
     await loadHome();

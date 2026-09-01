@@ -457,51 +457,48 @@ def run_works(
         except Exception:
             exclude_tag_ids.update(q.exclude_tags)
 
-    # co-star: ≥2 actors → intersect filmographies
-    if q.co_star and len(q.actors) >= 2:
+    # Collect entities specified in query
+    entities: list[tuple[str, str]] = []
+    if q.list_id:
+        eid = resolver.entity("list", q.list_id, q.zone) if not _looks_id(q.list_id) else q.list_id
+        entities.append(("list", eid))
+    if q.maker:
+        entities.append(("maker", resolver.entity("maker", q.maker, q.zone)))
+    if q.director:
+        entities.append(("director", resolver.entity("director", q.director, q.zone)))
+    if q.series:
+        entities.append(("series", resolver.entity("series", q.series, q.zone)))
+    if q.code:
+        entities.append(("code", resolver.entity("code", q.code, q.zone)))
+    for a in q.actors:
+        entities.append(("actor", resolver.entity("actor", a, q.zone)))
+
+    if len(entities) > 1:
         lists: list[list[dict[str, Any]]] = []
-        for ref in q.actors:
-            eid = resolver.entity("actor", ref, q.zone)
+        for kind, eid in entities:
             lists.append(
                 _fetch_entity_movies(
                     client,
-                    "actor",
+                    kind,
                     eid,
                     q,
                     main,
-                    filter_by_tags,
+                    filter_by_tags if kind != "list" else "",
                     force_all=True,
                 )
             )
         movies = _intersect_by_id(lists)
+    elif len(entities) == 1:
+        kind, eid = entities[0]
+        movies = _fetch_entity_movies(
+            client,
+            kind,
+            eid,
+            q,
+            main,
+            filter_by_tags if kind != "list" else "",
+        )
     else:
-        entity: tuple[str, str] | None = None
-        if q.list_id:
-            entity = (
-                "list",
-                resolver.entity("list", q.list_id, q.zone)
-                if not _looks_id(q.list_id)
-                else q.list_id,
-            )
-        elif q.director:
-            entity = ("director", resolver.entity("director", q.director, q.zone))
-        elif q.maker:
-            entity = ("maker", resolver.entity("maker", q.maker, q.zone))
-        elif q.code:
-            entity = ("code", resolver.entity("code", q.code, q.zone))
-        elif q.series:
-            entity = ("series", resolver.entity("series", q.series, q.zone))
-        elif q.actors:
-            entity = ("actor", resolver.entity("actor", q.actors[0], q.zone))
-
-        if entity:
-            kind, eid = entity
-            if entity[0] != "list" and tag_ids:
-                filter_by_tags = ",".join(tag_ids)
-            movies = _fetch_entity_movies(
-                client, kind, eid, q, main, filter_by_tags if entity else ""
-            )
-        else:
             mask = build_tag_filter(
                 q.zone, main or None, tag_ids or None, q.year, q.month
             )

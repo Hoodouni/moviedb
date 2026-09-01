@@ -78,6 +78,12 @@ class JavdbClient:
         form: dict[str, Any] | None = None,
     ) -> ApiEnvelope:
         """HTTP call. GET uses query params; POST prefers form body (App style)."""
+        from moviedb.backup_domains import (
+            decrypt_backup_domains,
+            get_active_api_domains,
+            save_cached_domains,
+        )
+
         public = self.public_params()
         headers = {
             "jdsignature": make_jdsignature(),
@@ -110,65 +116,102 @@ class JavdbClient:
                         merged[k] = v
             req_params = merged
 
-        try:
-            resp = self._client.request(
-                method_u,
-                path,
-                params=req_params,
-                data=req_data,
-                json=req_json,
-                headers=headers,
-            )
-        except httpx.HTTPError as e:
-            raise TransportError(str(e)) from e
+        # Build candidate domain list for failover (if no custom mock transport is injected)
+        candidate_domains = [self.config.base_url.rstrip("/")]
+        if getattr(self, "_transport", None) is None:
+            for d in get_active_api_domains():
+                norm = d.rstrip("/")
+                if norm not in candidate_domains:
+                    candidate_domains.append(norm)
 
-        if resp.status_code == 404:
-            raise NotFound(f"HTTP 404 {path}")
-        if resp.status_code == 429:
-            raise RateLimited(f"HTTP 429 {path}")
+        last_error: Exception | None = None
 
-        try:
-            body = resp.json()
-        except ValueError as e:
-            raise ApiError("InvalidJSON", resp.text[:200]) from e
+        for domain_idx, domain in enumerate(candidate_domains):
+            if domain != self.config.base_url.rstrip("/"):
+                self.config.base_url = domain
+                self._client.base_url = httpx.URL(domain)
 
-        if not isinstance(body, dict) or "success" not in body:
-            raise ApiError(
-                "InvalidEnvelope",
-                f"status={resp.status_code} body={str(body)[:200]}",
-            )
+            try:
+                resp = self._client.request(
+                    method_u,
+                    path,
+                    params=req_params,
+                    data=req_data,
+                    json=req_json,
+                    headers=headers,
+                )
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPError) as e:
+                last_error = TransportError(str(e))
+                if domain_idx < len(candidate_domains) - 1:
+                    continue
+                raise last_error from e
 
-        env = ApiEnvelope.model_validate(body)
-        if env.ok:
-            return env
+            if resp.status_code in {502, 503, 504} and domain_idx < len(candidate_domains) - 1:
+                last_error = TransportError(f"HTTP {resp.status_code} on {domain}")
+                continue
 
-        action = env.action or ""
-        message = env.message or ""
-        lowered = f"{action} {message}".lower()
+            if resp.status_code == 404:
+                raise NotFound(f"HTTP 404 {path}")
+            if resp.status_code == 429:
+                raise RateLimited(f"HTTP 429 {path}")
 
-        if "jdsignature" in message.lower() or action in {
-            "ParameterInvalid",
-            "SignatureInvalid",
-            "InvalidSignature",
-        }:
-            if "jdsignature" in message.lower() or "signature" in lowered:
+            try:
+                body = resp.json()
+            except ValueError as e:
+                raise ApiError("InvalidJSON", resp.text[:200]) from e
+
+            if not isinstance(body, dict) or "success" not in body:
+                raise ApiError(
+                    "InvalidEnvelope",
+                    f"status={resp.status_code} body={str(body)[:200]}",
+                )
+
+            env = ApiEnvelope.model_validate(body)
+            if env.ok:
+                # If startup payload contains fresh backup_domains_data, cache it
+                if (
+                    isinstance(env.data, dict)
+                    and "backup_domains_data" in env.data
+                    and env.data["backup_domains_data"]
+                ):
+                    try:
+                        dec = decrypt_backup_domains(env.data["backup_domains_data"])
+                        save_cached_domains(dec)
+                    except Exception:
+                        pass
+                return env
+
+            action = env.action or ""
+            message = env.message or ""
+            lowered = f"{action} {message}".lower()
+
+            if "jdsignature" in message.lower() or action in {
+                "ParameterInvalid",
+                "SignatureInvalid",
+                "InvalidSignature",
+            }:
+                if "jdsignature" in message.lower() or "signature" in lowered:
+                    raise SignatureRejected(f"{action}: {message}")
+
+            if action in _AUTH_ACTIONS or "login" in lowered or "token" in lowered:
+                if action in {"TokenExpired", "JWTVerificationError", "TokenInvalid"}:
+                    raise AuthExpired(f"{action}: {message}")
+                raise AuthRequired(f"{action}: {message}")
+
+            if action in {"NotFound", "RecordNotFound"} or resp.status_code == 404:
+                raise NotFound(f"{action}: {message}")
+
+            if "rate" in lowered or "too many" in lowered:
+                raise RateLimited(f"{action}: {message}")
+
+            if action == "ParameterInvalid" and "jdsignature" in message.lower():
                 raise SignatureRejected(f"{action}: {message}")
 
-        if action in _AUTH_ACTIONS or "login" in lowered or "token" in lowered:
-            if action in {"TokenExpired", "JWTVerificationError", "TokenInvalid"}:
-                raise AuthExpired(f"{action}: {message}")
-            raise AuthRequired(f"{action}: {message}")
+            raise ApiError(action, message)
 
-        if action in {"NotFound", "RecordNotFound"} or resp.status_code == 404:
-            raise NotFound(f"{action}: {message}")
-
-        if "rate" in lowered or "too many" in lowered:
-            raise RateLimited(f"{action}: {message}")
-
-        if action == "ParameterInvalid" and "jdsignature" in message.lower():
-            raise SignatureRejected(f"{action}: {message}")
-
-        raise ApiError(action, message)
+        if last_error:
+            raise last_error
+        raise TransportError("All API domain candidates failed")
 
     def get(self, path: str, **kwargs: Any) -> ApiEnvelope:
         return self.request("GET", path, **kwargs)

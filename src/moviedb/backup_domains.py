@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import json
+from pathlib import Path
 from typing import Any, Final
 
 from Crypto.Cipher import AES
@@ -96,3 +97,109 @@ def decrypt_backup_domains(
     if not isinstance(data, dict):
         raise ValueError("expected JSON object")
     return data
+
+
+DEFAULT_API_DOMAINS: Final = (
+    "https://apidd.spthgb.com",
+    "https://apidd.czssdgz.com",
+    "https://jdforrepam.com",
+)
+
+DEFAULT_BACKUP_URLS: Final = (
+    "https://app-1392310394.cos.ap-guangzhou.myqcloud.com/ds_store",
+)
+
+DEFAULT_DOMAINS_CACHE_PATH = (
+    Path.home() / ".config" / "moviedb" / "domains.json"
+)
+
+
+def load_cached_domains(
+    cache_path: Path | None = None,
+    max_age_seconds: int = 86400,
+) -> dict[str, Any] | None:
+    """Load cached domains from disk if not older than max_age_seconds."""
+    p = cache_path or DEFAULT_DOMAINS_CACHE_PATH
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        updated_at = data.get("updated_at", 0)
+        import time
+
+        if max_age_seconds > 0 and (time.time() - updated_at > max_age_seconds):
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def save_cached_domains(
+    data: dict[str, Any],
+    cache_path: Path | None = None,
+) -> Path:
+    """Save domain dictionary to disk cache."""
+    p = cache_path or DEFAULT_DOMAINS_CACHE_PATH
+    p.parent.mkdir(parents=True, exist_ok=True)
+    import os
+    import time
+
+    payload = dict(data)
+    payload["updated_at"] = int(time.time())
+    p.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(p, 0o600)
+    return p
+
+
+def fetch_backup_domains_from_cos(
+    backup_urls: list[str] | tuple[str, ...] | None = None,
+    timeout: float = 4.0,
+) -> dict[str, Any] | None:
+    """Fetch encrypted domain blob from Tencent COS or backup endpoints and decrypt."""
+    import httpx
+
+    urls = backup_urls or DEFAULT_BACKUP_URLS
+    for u in urls:
+        try:
+            resp = httpx.get(u, timeout=timeout)
+            if resp.status_code == 200 and resp.text:
+                data = decrypt_backup_domains(resp.text)
+                if isinstance(data, dict) and data.get("apiDomains"):
+                    return data
+        except Exception:
+            continue
+    return None
+
+
+def get_active_api_domains(
+    *,
+    force_refresh: bool = False,
+    cache_path: Path | None = None,
+) -> list[str]:
+    """Return ordered list of active API domains (cached -> COS -> built-in defaults)."""
+    if not force_refresh:
+        cached = load_cached_domains(cache_path=cache_path)
+        if cached and isinstance(cached.get("apiDomains"), list) and cached["apiDomains"]:
+            domains = [str(d).rstrip("/") for d in cached["apiDomains"] if d]
+            if domains:
+                return domains
+
+    # Try fetching from COS
+    fetched = fetch_backup_domains_from_cos()
+    if fetched and isinstance(fetched.get("apiDomains"), list) and fetched["apiDomains"]:
+        save_cached_domains(fetched, cache_path=cache_path)
+        domains = [str(d).rstrip("/") for d in fetched["apiDomains"] if d]
+        if domains:
+            return domains
+
+    # Fallback to defaults
+    return [d.rstrip("/") for d in DEFAULT_API_DOMAINS]
+
+
+def get_primary_api_domain() -> str:
+    """Return highest-priority active API domain."""
+    domains = get_active_api_domains()
+    return domains[0] if domains else DEFAULT_API_DOMAINS[0]
+

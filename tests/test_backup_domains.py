@@ -51,3 +51,27 @@ def test_decrypt_raw_bytes_roundtrip_shape():
     raw = base64.b64decode(payload)
     data = decrypt_backup_domains(raw)
     assert "imageEndpoint" in data
+
+
+def test_cached_domains_roundtrip(tmp_path: Path):
+    from moviedb.backup_domains import (
+        get_active_api_domains,
+        load_cached_domains,
+        save_cached_domains,
+    )
+
+    cache_file = tmp_path / "domains.json"
+    assert load_cached_domains(cache_file) is None
+
+    sample = {
+        "apiDomains": ["https://custom1.example.com", "https://custom2.example.com"],
+        "backupUrls": ["https://backup.example.com"],
+    }
+    save_cached_domains(sample, cache_file)
+    loaded = load_cached_domains(cache_file)
+    assert loaded is not None
+    assert loaded["apiDomains"] == sample["apiDomains"]
+
+    domains = get_active_api_domains(cache_path=cache_file)
+    assert domains == ["https://custom1.example.com", "https://custom2.example.com"]
+

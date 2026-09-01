@@ -6,12 +6,15 @@ import hashlib
 import os
 import secrets
 import threading
+import time
 from pathlib import Path
+from threading import Lock
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -34,6 +37,46 @@ _ALLOWED_IMG_HOST_SUFFIXES = (
 )
 
 
+class TTLCache:
+    """Thread-safe in-memory cache with TTL expiration."""
+
+    def __init__(self, maxsize: int = 1000, default_ttl: float = 300.0):
+        self.maxsize = maxsize
+        self.default_ttl = default_ttl
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._lock = Lock()
+
+    def get(self, key: str) -> Any | None:
+        with self._lock:
+            entry = self._cache.get(key)
+            if entry is None:
+                return None
+            expire_at, val = entry
+            if time.monotonic() > expire_at:
+                del self._cache[key]
+                return None
+            return val
+
+    def set(self, key: str, val: Any, ttl: float | None = None) -> None:
+        with self._lock:
+            if len(self._cache) >= self.maxsize:
+                now = time.monotonic()
+                keys_to_del = [k for k, (exp, _) in self._cache.items() if now > exp]
+                if len(keys_to_del) < max(1, self.maxsize // 5):
+                    keys_to_del = list(self._cache.keys())[: max(1, self.maxsize // 5)]
+                for k in keys_to_del:
+                    self._cache.pop(k, None)
+            exp = time.monotonic() + (ttl if ttl is not None else self.default_ttl)
+            self._cache[key] = (exp, val)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._cache.clear()
+
+
+_CACHE = TTLCache(maxsize=1000, default_ttl=300.0)
+
+
 def _client() -> JavdbClient:
     c = JavdbClient()
     st = load_auth()
@@ -53,6 +96,7 @@ def create_app(
 ) -> FastAPI:
     token = (ui_token or os.environ.get("MOVIEDB_UI_TOKEN") or "").strip()
     app = FastAPI(title="moviedb", docs_url=None, redoc_url=None)
+    app.add_middleware(GZipMiddleware, minimum_size=500)
     from moviedb.agent_files import default_home
 
     app.state.data_home = Path(data_home) if data_home else default_home()
@@ -137,11 +181,19 @@ def create_app(
         zone: str | None = None,
         page: int = 1,
         limit: int | None = 20,
+        nocache: bool = False,
     ) -> Any:
+        ck = f"search:{q}:{type_}:{zone}:{page}:{limit}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             with _client() as c:
                 env = c.search(q, page=page, type_=type_, zone=zone, limit=limit)
-                return env.data or {}
+                data = env.data or {}
+                _CACHE.set(ck, data, ttl=300.0)
+                return data
         except Exception as e:
             return _err(e)
 
@@ -150,6 +202,10 @@ def create_app(
         actor: list[str] | None = Query(None),
         tag: list[str] | None = Query(None),
         list_id: str | None = Query(None, alias="list"),
+        maker: str | None = None,
+        director: str | None = None,
+        series: str | None = None,
+        code: str | None = None,
         single: bool = False,
         zone: str = "censored",
         sort: str = "release",
@@ -158,11 +214,21 @@ def create_app(
         limit: int = 20,
         year: str = "",
         since: str = "",
+        nocache: bool = False,
     ) -> Any:
+        ck = f"works:{sorted(actor or [])}:{sorted(tag or [])}:{list_id}:{maker}:{director}:{series}:{code}:{single}:{zone}:{sort}:{order}:{page}:{limit}:{year}:{since}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         q = WorksQuery(
             actors=list(actor or []),
             tags=list(tag or []),
             list_id=list_id,
+            maker=maker,
+            director=director,
+            series=series,
+            code=code,
             single=single,
             zone=zone,
             sort=sort,
@@ -177,6 +243,10 @@ def create_app(
             "actors": q.actors,
             "tags": q.tags,
             "list": q.list_id,
+            "maker": q.maker,
+            "director": q.director,
+            "series": q.series,
+            "code": q.code,
             "main": q.main,
             "zone": q.zone,
             "year": q.year or None,
@@ -186,17 +256,55 @@ def create_app(
         }
         try:
             with _client() as c:
-                return _tool(services.works_list(c, q, filter_echo=filter_echo))
+                res = services.works_list(c, q, filter_echo=filter_echo)
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=300.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
     @app.get("/api/movie/{ref}")
-    def api_movie(ref: str, magnets: bool = False) -> Any:
+    def api_movie(ref: str, magnets: bool = False, nocache: bool = False) -> Any:
+        ck = f"movie:{ref}:{magnets}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(
-                    services.movie_get(c, ref, include_magnets=magnets)
-                )
+                res = services.movie_get(c, ref, include_magnets=magnets)
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=1800.0)
+                return _tool(res)
+        except Exception as e:
+            return _err(e)
+
+    @app.get("/api/maker/{ref}")
+    def api_maker(
+        ref: str,
+        zone: str = "censored",
+        nocache: bool = False,
+    ) -> Any:
+        """Maker detail."""
+        ck = f"maker:{ref}:{zone}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
+        try:
+            with _client() as c:
+                r = Resolver(c)
+                mid = r.entity("maker", ref, zone=zone)
+                env = c.search(ref, type_="maker", zone=zone)
+                makers = (env.data or {}).get("makers", []) if isinstance(env.data, dict) else []
+                maker_info = next((m for m in makers if str(m.get("id")) == mid), None)
+                if not maker_info and makers:
+                    maker_info = makers[0]
+                if not maker_info:
+                    maker_info = {"id": mid, "name": ref}
+                data = {"maker": maker_info}
+                _CACHE.set(ck, data, ttl=1800.0)
+                return data
         except Exception as e:
             return _err(e)
 
@@ -205,8 +313,14 @@ def create_app(
         ref: str,
         zone: str = "censored",
         enrich: bool = True,
+        nocache: bool = False,
     ) -> Any:
         """Actor detail + optional Gfriends HD avatar."""
+        ck = f"actor:{ref}:{zone}:{enrich}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             with _client() as c:
                 r = Resolver(c)
@@ -248,41 +362,61 @@ def create_app(
                         out["gfriends"] = hit
                     except Exception as ge:  # noqa: BLE001
                         out["gfriends"] = {"error": str(ge)}
+                _CACHE.set(ck, out, ttl=1800.0)
                 return out
         except Exception as e:
             return _err(e)
 
     @app.get("/api/movie/{ref}/lists")
-    def api_movie_lists(ref: str) -> Any:
+    def api_movie_lists(ref: str, nocache: bool = False) -> Any:
+        ck = f"movie_lists:{ref}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(services.movie_related_lists(c, ref))
+                res = services.movie_related_lists(c, ref)
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=1800.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
     @app.get("/api/movie/{ref}/reviews")
-    def api_reviews(ref: str, page: int = 1) -> Any:
+    def api_reviews(ref: str, page: int = 1, nocache: bool = False) -> Any:
+        ck = f"reviews:{ref}:{page}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             with _client() as c:
                 mid = Resolver(c).movie(ref)
                 env = c.reviews(mid, page=page)
                 data = env.data or {}
-                # normalize list
                 reviews = []
                 if isinstance(data, dict):
                     reviews = data.get("reviews") or []
-                return {
+                res = {
                     "movie_id": mid,
                     "page": page,
                     "reviews": reviews if isinstance(reviews, list) else [],
                     "raw": data,
                 }
+                _CACHE.set(ck, res, ttl=600.0)
+                return res
         except Exception as e:
             return _err(e)
 
     @app.get("/api/movie/{ref}/sources")
-    def api_play_sources(ref: str) -> Any:
+    def api_play_sources(ref: str, nocache: bool = False) -> Any:
         """External watch-page candidates (Jable / NJAV / MissAV / SupJAV)."""
+        ck = f"play_sources:{ref}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             from moviedb.play_sources import is_uncensored_number, resolve_play_sources
 
@@ -308,13 +442,19 @@ def create_app(
             }
             hit = resolve_play_sources(number, uncensored=uncen)
             hit["movie_id"] = mid
+            _CACHE.set(ck, hit, ttl=1800.0)
             return hit
         except Exception as e:
             return _err(e)
 
     @app.get("/api/movie/{ref}/missav")
-    def api_missav(ref: str, resolve: bool = True) -> Any:
+    def api_missav(ref: str, resolve: bool = True, nocache: bool = False) -> Any:
         """External MissAV play link candidates (not hosted by us)."""
+        ck = f"missav:{ref}:{resolve}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             from moviedb.missav import missav_candidates, number_slug, resolve_missav_url
 
@@ -338,6 +478,7 @@ def create_app(
                 }
             hit["movie_id"] = mid
             hit["number"] = number
+            _CACHE.set(ck, hit, ttl=1800.0)
             return hit
         except Exception as e:
             return _err(e)
@@ -349,14 +490,21 @@ def create_app(
         cnsub: bool = False,
         hd: bool = False,
         min_size: int = 0,
+        nocache: bool = False,
     ) -> Any:
+        ck = f"magnets:{ref}:{best}:{cnsub}:{hd}:{min_size}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(
-                    services.movie_magnets(
-                        c, ref, best=best, cnsub=cnsub, hd=hd, min_size=min_size
-                    )
+                res = services.movie_magnets(
+                    c, ref, best=best, cnsub=cnsub, hd=hd, min_size=min_size
                 )
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=600.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
@@ -366,14 +514,43 @@ def create_app(
         tag: list[str] | None = Query(None),
         match: str = "all",
         limit: int = 50,
+        nocache: bool = False,
     ) -> Any:
         tags = list(t or []) + list(tag or [])
+        ck = f"tag_search:{sorted(tags)}:{match}:{limit}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             from moviedb.db import connect
 
-            return _tool(
-                services.tag_search(connect(), tags, mode=match, limit=limit)
-            )
+            res = services.tag_search(connect(), tags, mode=match, limit=limit)
+            if res.ok:
+                _CACHE.set(ck, res, ttl=1800.0)
+            return _tool(res)
+        except Exception as e:
+            return _err(e)
+
+    @app.get("/api/tags/catalog")
+    def api_tags_catalog(zone: str = "censored", nocache: bool = False) -> Any:
+        """Structured tag taxonomy tree grouped by categories for specified zone."""
+        ck = f"tags_catalog:{zone}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
+        try:
+            from moviedb.filters import parse_zone
+            from moviedb.tags_cache import load_tags_doc
+
+            doc = load_tags_doc()
+            zd = str(parse_zone(zone))
+            block = doc.get(zd) or {}
+            cats = block.get("tags") if isinstance(block, dict) else []
+            data = {"zone": zone, "categories": cats if isinstance(cats, list) else []}
+            _CACHE.set(ck, data, ttl=7200.0)
+            return data
         except Exception as e:
             return _err(e)
 
@@ -382,18 +559,25 @@ def create_app(
         year: str | None = None,
         page: int = 1,
         all_pages: bool = Query(False, alias="all"),
+        nocache: bool = False,
     ) -> Any:
+        ck = f"top:{year}:{page}:{all_pages}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(
-                    services.top_list(
-                        c,
-                        year=year,
-                        page=None if all_pages else page,
-                        all_pages=all_pages,
-                        require_auth=True,
-                    )
+                res = services.top_list(
+                    c,
+                    year=year,
+                    page=None if all_pages else page,
+                    all_pages=all_pages,
+                    require_auth=True,
                 )
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=1800.0 if all_pages else 900.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
@@ -401,28 +585,51 @@ def create_app(
     def api_rank_movies(
         type_: str = Query("censored", alias="type"),
         period: str = "daily",
+        nocache: bool = False,
     ) -> Any:
+        ck = f"rank_movies:{type_}:{period}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             with _client() as c:
                 env = c.rankings(type_=type_, period=period)
-                return env.data or {}
+                data = env.data or {}
+                _CACHE.set(ck, data, ttl=900.0)
+                return data
         except Exception as e:
             return _err(e)
 
     @app.get("/api/rank/actors")
-    def api_rank_actors(period: str = "daily") -> Any:
+    def api_rank_actors(period: str = "daily", nocache: bool = False) -> Any:
+        ck = f"rank_actors:{period}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             with _client() as c:
                 env = c.ranking_actors(period)
-                return env.data or {}
+                data = env.data or {}
+                _CACHE.set(ck, data, ttl=900.0)
+                return data
         except Exception as e:
             return _err(e)
 
     @app.get("/api/favorites")
-    def api_favorites() -> Any:
+    def api_favorites(nocache: bool = False) -> Any:
+        ck = "favorites:index"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(services.favorites_index(c))
+                res = services.favorites_index(c)
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=300.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
@@ -431,37 +638,57 @@ def create_app(
         zone: str = "censored",
         per_actor: int = 5,
         sort: str = "release",
+        nocache: bool = False,
     ) -> Any:
+        ck = f"favorites_works:{zone}:{per_actor}:{sort}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(
-                    services.favorites_works(
-                        c, zone=zone, per_actor=per_actor, sort=sort
-                    )
+                res = services.favorites_works(
+                    c, zone=zone, per_actor=per_actor, sort=sort
                 )
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=300.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
     @app.get("/api/queue")
-    def api_queue(status: str = "want_watch", page: int = 1) -> Any:
+    def api_queue(status: str = "want_watch", page: int = 1, nocache: bool = False) -> Any:
+        ck = f"queue:{status}:{page}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return _tool(hit)
         try:
             with _client() as c:
-                return _tool(
-                    services.queue_list(
-                        c, status=status, page=page, require_auth=True
-                    )
+                res = services.queue_list(
+                    c, status=status, page=page, require_auth=True
                 )
+                if res.ok:
+                    _CACHE.set(ck, res, ttl=300.0)
+                return _tool(res)
         except Exception as e:
             return _err(e)
 
     @app.get("/api/history")
-    def api_history(page: int = 1) -> Any:
+    def api_history(page: int = 1, nocache: bool = False) -> Any:
+        ck = f"history:{page}"
+        if not nocache:
+            hit = _CACHE.get(ck)
+            if hit is not None:
+                return hit
         try:
             with _client() as c:
                 if not c.token:
                     raise HTTPException(401, "javdb login required: moviedb login")
                 env = c.recent_viewed(page=page)
-                return env.data or {}
+                data = env.data or {}
+                _CACHE.set(ck, data, ttl=180.0)
+                return data
         except HTTPException:
             raise
         except Exception as e:

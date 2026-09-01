@@ -56,6 +56,19 @@ def test_works_forwards_list_id():
     assert q.list_id == "AzWRXP"
 
 
+def test_works_forwards_maker():
+    result = ok_result(
+        "works.list",
+        {"movies": [], "count": 0, "filter": {"maker": "7R"}},
+        meta={"source": "remote"},
+    )
+    with patch("moviedb.services.works_list", return_value=result) as mock_w:
+        r = _get("/api/works", params={"maker": "7R"})
+    assert r.status_code == 200
+    q = mock_w.call_args[0][1]
+    assert q.maker == "7R"
+
+
 def test_works_returns_envelope_and_forwards_subset():
     result = ok_result(
         "works.list",

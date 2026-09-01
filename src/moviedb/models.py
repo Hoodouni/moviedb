@@ -24,7 +24,7 @@ class ApiEnvelope(BaseModel):
 
 
 class ClientConfig(BaseModel):
-    base_url: str = "https://jdforrepam.com"
+    base_url: str = "https://apidd.spthgb.com"
     platform: str = "android"
     app_channel: str = "official"
     app_version: str = "1.9.35"
